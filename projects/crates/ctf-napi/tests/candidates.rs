@@ -55,10 +55,33 @@ fn unknown_solver_sources_are_rejected_with_the_stable_code() {
 
     let error = CandidateResponse::from_set(&set).expect_err("unknown source must not map");
     assert_eq!(error.code(), "binary/unsupported");
+    assert_eq!(error.message(), "unsupported candidate source `rot13`");
 }
 
 #[test]
 fn source_enum_serializes_as_the_published_lowercase_values() {
     assert_eq!(serde_json::to_value(CandidateSource::Xor).expect("xor"), "xor");
     assert_eq!(serde_json::to_value(CandidateSource::Caesar).expect("caesar"), "caesar");
+}
+
+#[test]
+fn damaged_requests_keep_the_parse_code() {
+    for raw in [r#"{"#, r#"{"offset":"4"}"#, r#"{"offset":-1}"#, r#"{"length":"many"}"#] {
+        let error = CandidateRequest::parse(raw).expect_err("a damaged request must not parse");
+        assert_eq!(error.code(), "binary/parse");
+        assert!(error.message().starts_with("invalid CandidateRequest: "), "unexpected message for {raw}: {}", error.message());
+    }
+}
+
+#[test]
+fn boundary_limits_are_preserved_verbatim() {
+    let zero = CandidateRequest::parse(r#"{"limit":0}"#).expect("zero limit");
+    assert_eq!(zero.limit, 0);
+    assert_eq!(zero.offset, 0);
+    assert_eq!(zero.length, None);
+
+    let maximum = CandidateRequest::parse(r#"{"offset":18446744073709551615,"length":0,"limit":1}"#).expect("boundary request");
+    assert_eq!(maximum.offset, 18_446_744_073_709_551_615u64);
+    assert_eq!(maximum.length, Some(0));
+    assert_eq!(maximum.limit, 1);
 }

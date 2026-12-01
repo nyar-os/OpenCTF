@@ -42,7 +42,7 @@ pub mod workflow {
 
 pub use candidates::{Candidate, CandidateSet};
 pub use challenge::{BinaryView, Challenge, OpenCtf, OpenCtfOptions, parse_hex};
-pub use error::{CtfError, Result};
+pub use error::{CtfError, ErrorCode, Result};
 pub use evidence::{Evidence, EvidenceKind};
 pub use report::{ChallengeReport, capabilities};
 

@@ -16,11 +16,14 @@
 
 use std::collections::BTreeMap;
 
-use boost_crypto::{kdf::pbkdf2_hmac_sha1, mac::hmac_sha1};
+use boost_crypto::{encoding::hex_encode, kdf::pbkdf2_hmac_sha1, mac::hmac_sha1};
 use data_binary_inspect::BinarySession;
 use serde::{Deserialize, Serialize};
 
-use crate::{CtfError, Result};
+use crate::{
+    CtfError, Result,
+    capture::{self, Accept},
+};
 
 /// Default cap on decoded frames.
 const DEFAULT_FRAME_LIMIT: usize = 200_000;
@@ -28,14 +31,11 @@ const DEFAULT_FRAME_LIMIT: usize = 200_000;
 /// Hard cap on decoded frames.
 const MAX_FRAME_LIMIT: usize = 2_000_000;
 
-/// Maximum bytes accepted in one captured frame.
-const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
-
 /// Maximum distinct BSSIDs kept in the report.
 const MAX_SSIDS: usize = 128;
 
 /// Maximum bytes of one frame read for header, IE and EAPOL decoding.
-const FRAME_READ_LIMIT: usize = 4096;
+const FRAME_READ_LIMIT: u64 = 4096;
 
 /// Default frame cap for one handshake projection.
 const DEFAULT_HANDSHAKE_LIMIT: usize = 200_000;
@@ -245,9 +245,17 @@ pub fn analyze_handshakes(session: &BinarySession, options: &EapolOptions) -> Re
     }
     let limit = options.limit.clamp(1, MAX_FRAME_LIMIT);
     let mut scan = HandshakeScan::new();
-    let walk = walk_capture(session, start, size, limit, &mut |link_type, frame, _total, _timestamp| {
-        scan.ingest(link_type, frame);
-    })?;
+    let walk = capture::walk(
+        session,
+        start,
+        size,
+        limit,
+        FRAME_READ_LIMIT,
+        Accept::PcapOrPcapng,
+        &mut |link_type, frame, _total, _timestamp| {
+            scan.ingest(link_type, frame);
+        },
+    )?;
     if !matches!(walk.link_type, LINK_ETHERNET | LINK_80211 | LINK_RADIOTAP) {
         return Err(CtfError::parse(
             "the capture link type is not Wi-Fi or Ethernet; wifi-handshake expects ethernet (1), 802.11 (105) or radiotap (127)",
@@ -356,7 +364,7 @@ impl HandshakeScan {
         }
     }
 
-    fn finish(self, walk: Walk, override_ssid: Option<&str>, passphrases: &[String]) -> EapolReport {
+    fn finish(self, walk: capture::Walk, override_ssid: Option<&str>, passphrases: &[String]) -> EapolReport {
         let mut handshakes = Vec::new();
         let mut checked_total = 0usize;
         for pair in &self.order {
@@ -393,7 +401,7 @@ impl HandshakeScan {
                     key_version: part.key_version,
                     install: part.install,
                     secure: part.secure,
-                    nonce: hex(&part.nonce),
+                    nonce: hex_encode(&part.nonce),
                 });
             }
             handshakes.push(EapolHandshake {
@@ -402,16 +410,16 @@ impl HandshakeScan {
                 ssid,
                 messages,
                 complete: pending.parts.iter().any(|part| part.number == 1) && pending.parts.iter().any(|part| part.number == 2),
-                anonce: pending.anonce.map(|nonce| hex(&nonce)),
-                snonce: pending.snonce.map(|nonce| hex(&nonce)),
+                anonce: pending.anonce.map(|nonce| hex_encode(&nonce)),
+                snonce: pending.snonce.map(|nonce| hex_encode(&nonce)),
                 mic_verified: verified,
                 passphrase,
                 checked,
             });
         }
         EapolReport {
-            format: walk.format,
-            link: capture_link(walk.link_type),
+            format: walk.kind.as_str().to_string(),
+            link: link_name(walk.link_type),
             frames: walk.frames,
             eapol_frames: self.eapol_frames,
             handshakes,
@@ -588,25 +596,6 @@ fn prf512(pmk: &[u8; 32], label: &[u8], context: &[u8]) -> Option<[u8; 64]> {
     Some(output)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(DIGITS[(byte >> 4) as usize] as char);
-        output.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
-fn capture_link(link_type: u32) -> String {
-    match link_type {
-        LINK_ETHERNET => "ethernet".to_string(),
-        LINK_80211 => "802.11".to_string(),
-        LINK_RADIOTAP => "radiotap".to_string(),
-        other => format!("linktype-{other}"),
-    }
-}
-
 /// Summarizes one 802.11 capture.
 pub fn analyze(session: &BinarySession, options: &WifiOptions) -> Result<WifiReport> {
     let size = session.size();
@@ -616,37 +605,23 @@ pub fn analyze(session: &BinarySession, options: &WifiOptions) -> Result<WifiRep
     }
     let limit = options.limit.clamp(1, MAX_FRAME_LIMIT);
     let mut acc = Accumulator::new();
-    let walk = walk_capture(session, start, size, limit, &mut |link_type, frame, _total, _timestamp| {
-        acc.ingest(link_type, frame);
-    })?;
+    let walk = capture::walk(
+        session,
+        start,
+        size,
+        limit,
+        FRAME_READ_LIMIT,
+        Accept::PcapOrPcapng,
+        &mut |link_type, frame, _total, _timestamp| {
+            acc.ingest(link_type, frame);
+        },
+    )?;
     if walk.link_type != LINK_80211 && walk.link_type != LINK_RADIOTAP {
         return Err(CtfError::parse(
             "the capture link type is not 802.11; wifi expects radiotap (127) or raw 802.11 (105)",
         ));
     }
     Ok(acc.finish(walk))
-}
-
-#[derive(Clone, Copy)]
-enum Endian {
-    Little,
-    Big,
-}
-
-impl Endian {
-    fn u16(self, bytes: &[u8]) -> u16 {
-        match self {
-            Self::Little => u16::from_le_bytes([bytes[0], bytes[1]]),
-            Self::Big => u16::from_be_bytes([bytes[0], bytes[1]]),
-        }
-    }
-
-    fn u32(self, bytes: &[u8]) -> u32 {
-        match self {
-            Self::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            Self::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        }
-    }
 }
 
 struct SsidAcc {
@@ -712,7 +687,7 @@ impl Accumulator {
         }
     }
 
-    fn finish(self, walk: Walk) -> WifiReport {
+    fn finish(self, walk: capture::Walk) -> WifiReport {
         let mut frame_types: Vec<WifiFrameType> =
             self.types.into_iter().map(|(label, count)| WifiFrameType { label, count }).collect();
         frame_types.sort_by(|left, right| right.count.cmp(&left.count).then_with(|| left.label.cmp(&right.label)));
@@ -731,7 +706,7 @@ impl Accumulator {
         ssids.sort_by(|left, right| right.frames.cmp(&left.frames).then_with(|| left.bssid.cmp(&right.bssid)));
         ssids.truncate(MAX_SSIDS);
         WifiReport {
-            format: walk.format,
+            format: walk.kind.as_str().to_string(),
             link: link_name(walk.link_type),
             frames: walk.frames,
             bytes: walk.bytes,
@@ -743,205 +718,6 @@ impl Accumulator {
             capture: capture_support(),
         }
     }
-}
-
-/// Facts shared by every capture walk.
-struct Walk {
-    format: String,
-    link_type: u32,
-    frames: usize,
-    bytes: u64,
-    first_timestamp: Option<f64>,
-    last_timestamp: Option<f64>,
-    truncated: bool,
-}
-
-type Visit<'a> = &'a mut dyn FnMut(u32, &[u8], u64, f64);
-
-fn walk_capture(session: &BinarySession, start: u64, size: u64, limit: usize, visit: Visit<'_>) -> Result<Walk> {
-    let magic = session.read(start, 4)?;
-    let mut walk = Walk {
-        format: String::new(),
-        link_type: 0,
-        frames: 0,
-        bytes: 0,
-        first_timestamp: None,
-        last_timestamp: None,
-        truncated: false,
-    };
-    match [magic[0], magic[1], magic[2], magic[3]] {
-        [0x0a, 0x0d, 0x0d, 0x0a] => walk_pcapng(session, start, size, limit, &mut walk, visit)?,
-        [0xd4, 0xc3, 0xb2, 0xa1] => {
-            walk_pcap(session, start, size, Endian::Little, 1_000_000.0, limit, &mut walk, visit)?;
-        }
-        [0xa1, 0xb2, 0xc3, 0xd4] => {
-            walk_pcap(session, start, size, Endian::Big, 1_000_000.0, limit, &mut walk, visit)?;
-        }
-        [0x4d, 0x3c, 0xb2, 0xa1] => {
-            walk_pcap(session, start, size, Endian::Little, 1_000_000_000.0, limit, &mut walk, visit)?;
-        }
-        [0xa1, 0xb2, 0x3c, 0x4d] => {
-            walk_pcap(session, start, size, Endian::Big, 1_000_000_000.0, limit, &mut walk, visit)?;
-        }
-        _ => return Err(CtfError::parse("the range does not start with a pcap or pcapng header")),
-    }
-    Ok(walk)
-}
-
-fn record(walk: &mut Walk, link_type: u32, frame: &[u8], total: u64, timestamp: f64, visit: Visit<'_>) {
-    walk.frames += 1;
-    walk.bytes += total;
-    walk.first_timestamp.get_or_insert(timestamp);
-    walk.last_timestamp = Some(timestamp);
-    visit(link_type, frame, total, timestamp);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_pcap(
-    session: &BinarySession,
-    start: u64,
-    size: u64,
-    endian: Endian,
-    divisor: f64,
-    limit: usize,
-    walk: &mut Walk,
-    visit: Visit<'_>,
-) -> Result<()> {
-    let header = session.read(start + 4, 20)?;
-    let link_type = endian.u32(&header[16..20]);
-    walk.format = "pcap".to_string();
-    walk.link_type = link_type;
-    let mut cursor = start + 24;
-    while cursor + 16 <= size {
-        if walk.frames >= limit {
-            walk.truncated = cursor < size;
-            break;
-        }
-        let header_bytes = session.read(cursor, 16)?;
-        let seconds = endian.u32(&header_bytes[0..4]);
-        let fraction = endian.u32(&header_bytes[4..8]);
-        let captured = endian.u32(&header_bytes[8..12]);
-        if captured > MAX_FRAME_BYTES {
-            walk.truncated = true;
-            break;
-        }
-        let data_start = cursor + 16;
-        let data_end = match data_start.checked_add(u64::from(captured)) {
-            Some(end) if end <= size => end,
-            _ => {
-                walk.truncated = true;
-                break;
-            }
-        };
-        let head = session.read(data_start, u64::from(captured).min(FRAME_READ_LIMIT as u64))?;
-        let timestamp = f64::from(seconds) + f64::from(fraction) / divisor;
-        record(walk, link_type, head, u64::from(captured), timestamp, visit);
-        cursor = data_end;
-    }
-    if cursor + 16 > size && cursor < size {
-        walk.truncated = true;
-    }
-    Ok(())
-}
-
-fn walk_pcapng(session: &BinarySession, start: u64, size: u64, limit: usize, walk: &mut Walk, visit: Visit<'_>) -> Result<()> {
-    walk.format = "pcapng".to_string();
-    let mut cursor = start;
-    let mut endian: Option<Endian> = None;
-    let mut interfaces: Vec<u32> = Vec::new();
-    while cursor + 12 <= size {
-        if walk.frames >= limit {
-            walk.truncated = cursor < size;
-            break;
-        }
-        let magic = session.read(cursor, 4)?;
-        if magic == [0x0a, 0x0d, 0x0d, 0x0a] {
-            let bom = session.read(cursor + 8, 4)?;
-            endian = match [bom[0], bom[1], bom[2], bom[3]] {
-                [0x4d, 0x3c, 0x2b, 0x1a] => Some(Endian::Little),
-                [0x1a, 0x2b, 0x3c, 0x4d] => Some(Endian::Big),
-                _ => return Err(CtfError::parse("the pcapng byte-order magic is unknown")),
-            };
-            interfaces.clear();
-        }
-        let Some(order) = endian else {
-            return Err(CtfError::parse("a pcapng packet block appears before the section header"));
-        };
-        let head = session.read(cursor, 8)?;
-        let block_type = order.u32(&head[0..4]);
-        let total = u64::from(order.u32(&head[4..8]));
-        if total < 12 || total % 4 != 0 {
-            walk.truncated = true;
-            break;
-        }
-        let block_end = match cursor.checked_add(total) {
-            Some(end) if end <= size => end,
-            _ => {
-                walk.truncated = true;
-                break;
-            }
-        };
-        match block_type {
-            0x0a0d_0d0a => {}
-            1 => {
-                let body = session.read(cursor + 8, total - 12)?;
-                if body.len() < 8 {
-                    walk.truncated = true;
-                    break;
-                }
-                let link_type = u32::from(order.u16(&body[0..2]));
-                if interfaces.is_empty() {
-                    walk.link_type = link_type;
-                }
-                interfaces.push(link_type);
-            }
-            6 => {
-                let body = session.read(cursor + 8, total - 12)?;
-                if body.len() < 20 {
-                    walk.truncated = true;
-                    break;
-                }
-                let interface_id = order.u32(&body[0..4]) as usize;
-                let seconds = u64::from(order.u32(&body[4..8]));
-                let sub = u64::from(order.u32(&body[8..12]));
-                let captured = order.u32(&body[12..16]);
-                if captured > MAX_FRAME_BYTES {
-                    walk.truncated = true;
-                    break;
-                }
-                let data_end = 20usize + captured as usize;
-                if data_end > body.len() {
-                    walk.truncated = true;
-                    break;
-                }
-                let link_type = interfaces.get(interface_id).copied().unwrap_or(u32::MAX);
-                let timestamp = ((seconds << 32) | sub) as f64 / 1_000_000.0;
-                let frame = &body[20..data_end];
-                let head = &frame[..frame.len().min(FRAME_READ_LIMIT)];
-                record(walk, link_type, head, u64::from(captured), timestamp, visit);
-            }
-            3 => {
-                let body = session.read(cursor + 8, total - 12)?;
-                if body.len() < 4 {
-                    walk.truncated = true;
-                    break;
-                }
-                let original = order.u32(&body[0..4]) as usize;
-                let data = &body[4..];
-                let take = original.min(data.len());
-                let sample = &data[..take];
-                let head = &sample[..sample.len().min(FRAME_READ_LIMIT)];
-                let link_type = interfaces.first().copied().unwrap_or(u32::MAX);
-                record(walk, link_type, head, u64::from(original as u32), 0.0, visit);
-            }
-            _ => {}
-        }
-        cursor = block_end;
-    }
-    if cursor + 12 > size && cursor < size {
-        walk.truncated = true;
-    }
-    Ok(())
 }
 
 /// Decodes a radiotap preamble and returns the payload offset plus any channel
@@ -1122,6 +898,7 @@ fn band_for(frequency: Option<u16>, channel: Option<u16>) -> String {
 
 fn link_name(link_type: u32) -> String {
     match link_type {
+        LINK_ETHERNET => "ethernet".to_string(),
         LINK_80211 => "802.11".to_string(),
         LINK_RADIOTAP => "radiotap".to_string(),
         other => format!("linktype-{other}"),
@@ -1138,16 +915,4 @@ fn align_up(value: usize, align: usize) -> usize {
 
 fn bump(map: &mut BTreeMap<String, usize>, key: &str) {
     *map.entry(key.to_string()).or_insert(0) += 1;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pmk_matches_the_ieee_vector() {
-        let mut pmk = [0u8; 32];
-        pbkdf2_hmac_sha1(b"password", b"IEEE", 4096, &mut pmk).expect("pbkdf2");
-        assert_eq!(hex(&pmk), "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
-    }
 }

@@ -449,21 +449,6 @@ fn engine_hexdump_uses_its_configured_length() {
 }
 
 #[test]
-fn engine_options_round_trip_through_json() {
-    let file = TempFile::new("engine-json");
-    file.write(b"\x00engine\x00");
-    let raw = serde_json::json!({ "path": file.path(), "min_string_len": 2 }).to_string();
-    let engine = OpenCtf::from_options_json(&raw).expect("engine from json");
-    assert_eq!(engine.options().min_string_len, 2);
-    assert_eq!(engine.options().strings_limit, Some(100));
-    assert_eq!(engine.options().hexdump_length, 256);
-    assert_eq!(engine.strings(None, None).hits[0].value, "engine");
-
-    let error = OpenCtf::from_options_json("{}").unwrap_err();
-    assert_eq!(error.code(), "binary/parse");
-}
-
-#[test]
 fn capabilities_declare_what_is_not_implemented() {
     let matrix = open_ctf_domain::capabilities();
     assert_eq!(matrix["formats"]["pe"], "supported");

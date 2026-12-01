@@ -422,8 +422,10 @@ fn default_hexdump_length() -> u64 {
 
 /// Inputs of one [`OpenCtf`] session.
 ///
-/// Serialized as JSON with camelCase keys, so `{ "path": "...", "minStringLen": 4 }`
-/// is the wire form the addon and the TypeScript client both use.
+/// Serialized with the domain's native `snake_case` field names, so
+/// `{ "path": "...", "min_string_len": 4 }` is the domain wire form. The
+/// Node-API binding rewrites the caller's `camelCase` keys at that boundary;
+/// this type carries no `camelCase` Serde renaming of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenCtfOptions {
     /// Binary to open.
@@ -476,13 +478,6 @@ impl OpenCtf {
     pub fn new(options: OpenCtfOptions) -> Result<Self> {
         let session = BinarySession::open(options.inspect_options())?;
         Ok(Self { session, options })
-    }
-
-    /// Builds a session from its JSON wire form.
-    pub fn from_options_json(raw: &str) -> Result<Self> {
-        let options: OpenCtfOptions =
-            serde_json::from_str(raw).map_err(|error| CtfError::parse(format!("invalid OpenCtfOptions: {error}")))?;
-        Self::new(options)
     }
 
     /// Options this session was built from.

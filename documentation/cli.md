@@ -866,6 +866,46 @@ resolution; `pcapng` is rejected instead of guessed. Ethernet, raw IPv4/IPv6 and
 IPv4/IPv6 link types are walked far enough to aggregate protocols and TCP/UDP
 endpoints; payloads are never reassembled.
 
+### `wifi <file>`
+
+```bash
+open-ctf wifi ./samples/capture.pcap
+open-ctf wifi ./samples/capture.pcapng --offset 0x100 --limit 5000
+```
+
+| Flag               | Default | Meaning                                        |
+|--------------------|---------|------------------------------------------------|
+| `--offset <offset>`| `0`     | File offset of the capture magic.              |
+| `--limit <count>`  | `200000`| Frames to decode; capped at two million.       |
+
+Reads `pcap` and `pcapng` containers carrying radiotap or raw 802.11 frames.
+The report counts frame types and lists beacon or probe-response BSSIDs with
+SSID, channel, band and advertised security. A live radio is never opened, so
+`truncated` marks only a limit or a malformed block.
+
+### `wifi-handshake <file>`
+
+```bash
+open-ctf wifi-handshake ./samples/handshake.pcap
+open-ctf wifi-handshake ./samples/handshake.pcap --ssid lab --passphrase hunter2
+open-ctf wifi-handshake ./samples/handshake.pcap --passlist ./wordlist.txt
+```
+
+| Flag                 | Default | Meaning                                              |
+|----------------------|---------|------------------------------------------------------|
+| `--offset <offset>`  | `0`     | File offset of the capture magic.                    |
+| `--limit <count>`    | `200000`| Frames to decode; capped at two million.             |
+| `--ssid <ssid>`      | beacons | SSID used for PMK derivation.                        |
+| `--passphrase <text>`| none    | Candidate passphrase; up to 256 are tested.          |
+| `--passlist <path>`  | none    | File with one candidate passphrase per line.         |
+
+Groups EAPOL-Key frames by BSSID and station and reports messages 1 through 4
+with their replay counter, key descriptor version, nonces and install/secure
+bits. A handshake is `complete` when messages 1 and 2 are present; the message 2
+MIC is checked against the candidate passphrases, and a match is reported as
+`verified` with the passphrase. Ethernet, radiotap and raw 802.11 link types are
+walked. Speculative decryption or live capture is out of scope.
+
 ### `diff <left> <right>`
 
 ```bash

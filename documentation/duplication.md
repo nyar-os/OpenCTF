@@ -125,7 +125,9 @@ root, so the test surface did not change.
 
 | Path              | Reason |
 |-------------------|--------|
-| `src/pcap.rs`     | No `data-binary-pcap` owner. Frame, endpoint and protocol projection is CTF policy over the session bytes. |
+| `src/capture.rs`  | Shared classic `pcap`/`pcapng` reader behind `pcap` and `wifi`. No `data-binary-pcap` owner; endian, magic, block walk and truncation rules live here once. |
+| `src/pcap.rs`     | No `data-binary-pcap` owner. Frame, endpoint and protocol projection is CTF policy over the `capture` walk. |
+| `src/wifi.rs`     | No 802.11/EAPOL owner. Radiotap, management/IE, EAPOL-Key and PMK/PTK policy is CTF-specific; the container walk comes from `capture`. |
 | `src/png.rs`      | The `data-binary-png` walker is not available yet; chunk order, text policy and `IEND` trailing data stay product-side. Chunk CRC-32 calls `data-checksum` and `zTXt`/`iTXt` call `data-compression`. |
 | `src/packer.rs`   | Packer section names, marker table, confidence tiers and PE corroboration are product policy; no shared owner exposes the same confidence contract. |
 | `src/overlay.rs`  | Overlay/last-section heuristic and the overlay signature list are CTF policy; Shannon entropy calls `data-binary-inspect::entropy` and only the rounding stays product-side. |
@@ -135,6 +137,7 @@ root, so the test surface did not change.
 | `src/probe.rs`    | `data-binary-probe` owns the anchored pass; embedded-magic and zip tail-window scans are CTF policy. |
 | `src/inflate.rs`  | `data-compression` owns the DEFLATE/zlib/gzip envelopes; options, caps and report shape are product-side. |
 | `src/owners.rs`   | Projection glue only: open the session, call the owner, map its type. No parser. |
+| `src/bytes.rs`    | Shared zlib-header sniff and spaced-hex preview for `inflate` and `overlay`; a helper module, not a format owner. |
 
 ## Compression status
 
@@ -158,7 +161,7 @@ standard hex/base64 conversions.
 
 ## Remaining upstream work
 
-1. `pcap` frame/endpoint facts → a `data-binary-pcap` owner.
+1. `pcap`/`wifi` container and frame facts → a `data-binary-pcap` owner.
 2. `png` chunk structure, text policy and pixel preview → a shared image owner;
    the chunk CRC-32 and DEFLATE calls already use their owners.
 3. `packer` signature confidence → a `data-binary-probe` + `data-binary-pe`

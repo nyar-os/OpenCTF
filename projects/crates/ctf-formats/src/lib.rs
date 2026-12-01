@@ -13,9 +13,11 @@
 //!   Tauri / Python bytecode containers (`data-binary-container`). It opens the
 //!   session, calls the owner and maps the owner type onto the existing report
 //!   shape; no format constant or opcode table is decoded there.
-//! - `pcap`, `png`, `packer`, `overlay` and `unpack` are the CTF projections
-//!   this pass keeps; the frame, chunk, signature and 7z orchestration facts
-//!   have no owner in the pinned revision.
+//! - `pcap`, `wifi`, `png`, `packer`, `overlay` and `unpack` are the CTF
+//!   projections this pass keeps; the frame, chunk, signature and 7z
+//!   orchestration facts have no owner in the pinned revision. `capture` is the
+//!   one `pcap`/`pcapng` reader behind `pcap` and `wifi`, and `bytes` holds the
+//!   zlib-header and spaced-hex helpers those projections share.
 //! - `disasm` calls `data-binary-x64::decode`, `probe` uses
 //!   `data-binary-probe` and `inflate` calls `data-compression`; only the
 //!   report projection stays here.
@@ -25,6 +27,8 @@
 
 #![recursion_limit = "256"]
 
+mod bytes;
+mod capture;
 mod owners;
 
 pub mod disasm;

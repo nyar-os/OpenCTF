@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use data_binary_inspect::{BinaryFormat, BinarySession};
 use serde::{Deserialize, Serialize};
 
-use crate::{CtfError, Result};
+use crate::{
+    CtfError, Result,
+    bytes::{looks_like_zlib, spaced_hex},
+};
 
 /// Maximum number of container signatures reported for one overlay.
 const MAX_SIGNATURES: usize = 64;
@@ -301,16 +304,6 @@ fn pyinstaller_detail(bytes: &[u8], cookie: usize) -> Option<String> {
         index += 1;
     }
     Some("PyInstaller PKG cookie".to_string())
-}
-
-/// Whether the bytes carry a zlib header (deflate, valid check bits).
-fn looks_like_zlib(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] & 0x0f == 8 && bytes[0] >> 4 <= 7 && u16::from_be_bytes([bytes[0], bytes[1]]) % 31 == 0
-}
-
-/// Renders bytes as lowercase spaced hex.
-fn spaced_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Shannon entropy of one byte slice in bits per byte.

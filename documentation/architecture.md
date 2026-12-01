@@ -17,7 +17,7 @@ owns nothing else.
 |-----------|-------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Domain    | `../projects/crates/ctf-domain` (`open-ctf-domain`)               | The product: `Challenge`, `Candidate`/`CandidateSet`, `Evidence`/`EvidenceKind`, `ChallengeReport`, the stable `CtfError`, the `OpenCtf`/`BinaryView` session facade, and the workflow orchestration in `workflow/{identify,triage,solve,verify}.rs`. Product-side byte operations (`text`, `find`, `dump`, `carve`, `diff`, `entropy`) keep only the projection; their observation calls the pinned `data-binary-inspect`. |
 | Solvers   | `../projects/crates/ctf-solvers` (`open-ctf-solvers`)             | CTF algorithms: Caesar, single-byte XOR, de Bruijn cyclic patterns, text/byte decoders, digests, JWT decoding and URL decomposition. No format parsing, no report assembly. |
-| Formats   | `../projects/crates/ctf-formats` (`open-ctf-formats`)             | Format projections. `src/owners.rs` opens the session, calls the pinned owner and projects the owner type onto the existing report shape for PE, ELF, Mach-O and the pyc/PyInstaller/NSIS/asar/Tauri containers; it contains no parser. The product-local modules that remain are `pcap`, `png`, `packer`, `overlay`, `unpack`, `gadgets`, `disasm`, `probe` and `inflate`, each with its reason in `duplication.md`. `png` delegates chunk CRC-32 to `data-checksum`, `overlay` delegates Shannon entropy to `data-binary-inspect`, and `probe` delegates anchored signatures to `data-binary-probe`. |
+| Formats   | `../projects/crates/ctf-formats` (`open-ctf-formats`)             | Format projections. `src/owners.rs` opens the session, calls the pinned owner and projects the owner type onto the existing report shape for PE, ELF, Mach-O and the pyc/PyInstaller/NSIS/asar/Tauri containers; it contains no parser. The product-local modules that remain are `pcap`, `wifi`, `png`, `packer`, `overlay`, `unpack`, `gadgets`, `disasm`, `probe` and `inflate`, each with its reason in `duplication.md`. `png` delegates chunk CRC-32 to `data-checksum`, `overlay` delegates Shannon entropy to `data-binary-inspect`, and `probe` delegates anchored signatures to `data-binary-probe`. |
 | Upstream  | `data-binary-inspect`, `data-binary-pe`, `data-binary-mach-o`, `data-binary-container`, `data-binary-x64`, `data-binary-probe`, `data-compression`, `data-checksum` | Container detection, headers, sections, imports, exports, symbols, search, hex dumps, byte ranges, diff, entropy, encoded strings, address mapping, atomic patching, PE/ELF fact readers, Mach-O headers/segments/sections/exports/fixups/signatures, Python bytecode and PyInstaller/NSIS/asar/Tauri containers, x86/x64 instruction decoding, anchored byte signatures, the bounded DEFLATE/zlib/gzip envelopes, the Brotli (RFC 7932) decoder, and Adler-32/CRC-32. `data-compression` is consumed with the `deflate` and `brotli` features and `data-binary-x64` with `decode`. |
 | Binding   | `../projects/crates/ctf-napi` (`open-ctf-napi`)                   | JSON-in / JSON-out Node-API exports plus the WebView host. `commands/{binary,challenge,solver}.rs` forward only; `dto.rs` owns the private camelCase wire request/response (the candidate DTO plus the `request`/`to_wire` projection); `error.rs` owns the envelope; `lib.rs` owns the handle table. No inspection policy. |
 | SDK       | `projects/packages/open-ctf/src`                                  | `OpenCTF` session, report types, stable error translation, addon discovery. |
@@ -59,8 +59,10 @@ Rules:
 - A format moves into a shared owner only when its contract is neutral and a
   real producer needs it. `data-binary-inspect` owns byte observation; format
   schemas and version-specific error semantics stay with the format owner.
-- `pcap` and `packer` are product-local. Their frame and signature policy is
-  CTF-specific, and no shared owner exposes the same contract today.
+- `pcap`, `wifi` and `packer` are product-local. Their frame and signature
+  policy is CTF-specific, and no shared owner exposes the same contract today.
+  `capture` is the one `pcap`/`pcapng` reader behind `pcap` and `wifi`; the
+  endian, magic, block-walk and truncation rules have a single implementation.
 - `png` keeps only the chunk walk, text extraction and trailing-data policy.
   DEFLATE/zlib decoding calls `data-compression`, and chunk CRC-32 calls
   `data-checksum`. The walker leaves `ctf-formats` when the shared image owner
@@ -73,6 +75,8 @@ Rules:
   embedded-magic and tail-window policy that the owner does not express.
 - `unpack` delegates 7z indexing and the asar/NSIS/PyInstaller containers to
   their owners. Its extraction path safety, limits and report shape stay here.
+- `bytes` holds the zlib-header sniff and spaced-hex preview that `inflate` and
+  `overlay` share; it is a helper module, not a format owner.
 
 ## N-API naming
 
@@ -155,11 +159,13 @@ reports the whole-file hash before and after. OpenCTF adds no second writer:
 
 ## Error contract
 
-`ctf-domain/src/error.rs` owns the product failure: `CtfError` carries a stable
-`code` and a message, and `Result<T>` is its alias. `ctf-formats` and
-`ctf-solvers` surface the upstream `InspectError` re-exported under the same
-`CtfError` name, so a format or solver failure crosses the domain boundary
-through `From<InspectError>` without a second code set. The shared
+`ctf-domain/src/error.rs` owns the product failure: `CtfError` carries one
+`ErrorCode` variant and a message, and `Result<T>` is its alias. `ErrorCode` is
+a closed enum and `code()` derives the stable spelling from the variant, so no
+call site can invent a code. `ctf-formats` and `ctf-solvers` surface the
+upstream `InspectError` re-exported under the same `CtfError` name, so a format
+or solver failure crosses the domain boundary through `From<InspectError>`
+without a second code set. The shared
 `data-binary-inspect::InspectError` re-export path stays stable: the migrated
 byte-observation modules return the same owner errors (`binary/parse`,
 `binary/range`, `binary/unsupported`, `binary/io`) and the domain converts them
@@ -209,18 +215,20 @@ types onto the existing reports without renaming a field. `disasm` calls
 `data-binary-x64::decode` and `probe` calls `data-binary-probe` for its anchored
 pass. `iced-x86` was deleted from both manifests and `Cargo.lock`; `cargo tree
 -e normal,build,dev -i iced-x86` matches no package. The remaining
-`ctf-formats` modules are **product-local** in their policy: `pcap`, `png`,
-`packer`, `overlay`, `unpack`, `gadgets`, `disasm`, `probe` and `inflate` keep
-only CTF policy and report shape, while `png`/`overlay`/`probe` call the owners
-named above for compression, CRC, entropy and anchored signatures. The reasons
-are recorded in `duplication.md`.
+`ctf-formats` modules are **product-local** in their policy: `pcap`, `wifi`,
+`png`, `packer`, `overlay`, `unpack`, `gadgets`, `disasm`, `probe` and
+`inflate` keep only CTF policy and report shape, while `png`/`overlay`/`probe`
+call the owners named above for compression, CRC, entropy and anchored
+signatures. `capture` is the private `pcap`/`pcapng` reader shared by `pcap` and
+`wifi`. The reasons are recorded in `duplication.md`.
 
 Standard hex/base64 text conversions now call `boost_crypto::encoding`, the
 existing boundary that delegates base64 to `data-encoding`. `data-encoding` is
-still transitive, so no direct dependency was added; `inflate`/`overlay` keep
-their space-separated display format. `png` keeps its chunk walk and text
-policy while CRC-32 and DEFLATE already call their owners; the walker is
-replaced when the shared image owner exposes the same chunk facts.
+still transitive, so no direct dependency was added; `wifi` uses `hex_encode`,
+and `inflate`/`overlay` share the `bytes::spaced_hex` display helper. `png`
+keeps its chunk walk and text policy while CRC-32 and DEFLATE already call
+their owners; the walker is replaced when the shared image owner exposes the
+same chunk facts.
 
 A format may be classified and still unsupported, and a suffix is never treated
 as a support claim. Mach-O is `partial`: headers, load commands, segments, sections, dylibs, build versions,
@@ -242,14 +250,93 @@ that renders it:
 
 | Suite                                    | Covers                                                                    |
 |------------------------------------------|---------------------------------------------------------------------------|
-| `ctf-formats/tests/projections.rs`       | Format facts: headers, sections, directories, Mach-O load commands, PE resources, unpacking, Python bytecode, pcap, PNG chunk/CRC/text/trailing-data facts, DEFLATE truncation/checksum/limit paths, container failure paths, opcode tables, and Tauri assets against fixed Node.js Brotli vectors |
+| `ctf-formats/tests/projections.rs`       | Format facts: headers, sections, directories, Mach-O load commands, PE resources, unpacking, Python bytecode, pcap/wifi failure and capture boundaries, PNG chunk/CRC/text/trailing-data facts, DEFLATE truncation/checksum/limit paths, container failure paths, opcode tables, and Tauri assets against fixed Node.js Brotli vectors |
 | `ctf-solvers/tests/algorithms.rs`        | Solver ranking, previews and failure codes                                |
 | `ctf-solvers/tests/fixtures.rs`          | Fixture corpus identity (recorded SHA-256) and NIST digest vectors        |
 | `ctf-domain/tests/challenge.rs`          | `Challenge` classification, identify evidence, missing-file failure       |
 | `ctf-domain/tests/candidate.rs`          | Candidate ranking, deduplication, report conversion and the frozen JSON keys |
+| `ctf-domain/tests/error.rs`              | Published `ErrorCode` spellings, message envelope and `From<InspectError>` conversion |
 | `ctf-domain/tests/workflow.rs`           | Session defaults, capability matrix, patch, strings, search, find, dump, carve, diff, entropy, triage/solve/verify |
-| `ctf-napi/tests/candidates.rs`           | Private candidate DTO: request defaults, nested item keys, source enum values, unknown-solver rejection |
+| `ctf-napi/tests/candidates.rs`           | Private candidate DTO: request defaults, nested item keys, source enum values, unknown-solver rejection and damaged-input/boundary failures |
 
 No test module lives inside `src/`; `#[cfg(test)]` is not used. Format tests may
 reach the session facade through a dev-dependency on `open-ctf-domain` — that
 edge exists only for tests and never for the library build.
+
+## Second-round acceptance contract (2026-11-27)
+
+The four ledgers below were checked against the local manifests and source; no
+build, install or platform-matrix run is claimed.
+
+### Dependency ledger
+
+- Every Boost edge is a git dependency pinned to the full 40-character
+  `rev = "3e865d5c96ffe4e6d4da2143f63b3d29f12d0dd7"`, matching `Cargo.lock`.
+  The short `rev = "3e865d5c"` spelling no longer appears in the manifest.
+- Enabled features are explicit: `data-compression` with `deflate` and
+  `brotli`; `data-binary-x64` with `default-features = false, features = ["decode"]`;
+  `data-checksum`, `data-binary-probe` and `boost-crypto` without extra
+  features. No path dependency, branch or tag exists.
+- Forbidden in the production closure and absent from `Cargo.lock` on
+  2026-11-27: `iced-x86`, `brotli`, `miniz_oxide`, `flate2`, `lzma-rs`, `xz2`,
+  `zstd`, `bzip2`. Re-check each with
+  `cargo tree -e normal,build,dev -i <crate>` and a `Cargo.lock` name check.
+
+### Container consumption cards
+
+`data-binary-container` is five independent formats in one crate. Each is
+adjudicated separately.
+
+| Format | Owner entry | OpenCTF call site | Consumed range | Disposition |
+| --- | --- | --- | --- | --- |
+| PYC | `pyc::{analyze, sniff}`, `pyc_opcodes` | `ctf-formats/src/owners.rs` (pyc projection and opcode re-export), `disasm --format pyc` | CPython header, code objects, constants, opcode table | Keep; VM bytecode facts stay separate from packaging rules |
+| PyInstaller | `pyinstaller::{locate_cookie, analyze_carchive, analyze_pyz}` | `owners.rs`, `unpack.rs` | `CArchive` cookie, `PYZ` index, member compression | Keep |
+| ASAR | `asar::analyze` | `owners.rs`, `unpack.rs` | Header JSON, entry table, offsets | Keep |
+| NSIS | `nsis::{analyze, locate}` | `owners.rs`, `unpack.rs` | First-header block chain, payload chunks | Keep |
+| Tauri v2 | `tauri::{analyze, scan_assets}` | `owners.rs` | Interleaved asset table, Brotli blobs | Keep; an incomplete stream or trailing bytes reject the record |
+
+Both OpenCTF and OpenIDA call all five entries, so each format has two
+independent production downstreams. That is below the three-downstream
+admission threshold for new `data.*` scope, so the disposition is: keep the
+single implementation, freeze new variants, and re-adjudicate on a third
+independent consumer or when either product drops a format. `data-unity-serialized`
+has no CTF consumer; `wxapkg` stays in OpenGRE `gre-wechat`; `pcap` stays here.
+
+### Duplication ledger
+
+`documentation/duplication.md` is the per-module ledger. `owners.rs` contains no
+format constant, offset or opcode table. The ten product-local modules keep only
+CTF policy and call the owners named there for compression, CRC, entropy and
+anchored signatures. `ctf-solvers` has no Boost equivalent and is not a copy.
+
+### Binding boundary
+
+- Actual N-API entry points call `ctf_napi::dto::request::<OpenCtfOptions>`,
+  which rewrites JavaScript `camelCase` keys to `snake_case` before
+  deserialising, and `to_wire` restores the frozen `camelCase` keys on output.
+  `OpenCtfOptions` itself carries no serde rename, so the domain type does not
+  own the host protocol.
+- `OpenCtf::from_options_json` was deleted: the domain exposes `OpenCtf::new`
+  over `OpenCtfOptions` and nothing else parses JSON on the domain side.
+  `OpenCtfOptions` keeps `Deserialize` only because `ctf-napi` deserialises it
+  through the `snake_case` DTO helper; its doc comment states the native
+  `snake_case` form and must never be read as the host protocol.
+- Only `ctf-napi` DTOs may use camelCase serde attributes; `ctf-domain`,
+  `ctf-formats` and `ctf-solvers` carry none. Frozen candidate keys and enum
+  values are listed under "N-API naming" above.
+
+### Downstream test entry points
+
+OpenCTF is the designated corpus holder for DEFLATE and container facts:
+
+- `ctf-formats/tests/projections.rs` — DEFLATE/zlib/gzip fixed reference
+  vectors, empty payloads, dynamic Huffman, multi-block payloads, trailing
+  bytes, optional gzip header fields, bad Adler/CRC/ISIZE, envelope rejections,
+  PNG truncation/trailing/invalid `zTXt`, `limit=8` and `limit=1000` budget
+  exhaustion, and the per-container index, truncation and rejection paths.
+- `ctf-domain/tests/{challenge,candidate,error,workflow}.rs`.
+- `ctf-solvers/tests/{algorithms,fixtures}.rs`.
+- `ctf-napi/tests/candidates.rs` for the frozen DTO.
+
+Boost keeps only per-capability smoke; a missing fixture is a failure, not a
+skip.

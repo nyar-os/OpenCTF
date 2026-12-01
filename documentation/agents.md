@@ -15,9 +15,9 @@ the only support claim that counts.
 
 | Crate                       | Owns                                                                | Tests |
 |-----------------------------|---------------------------------------------------------------------|-------|
-| `ctf-domain` (`open-ctf-domain`) | `Challenge`, `Candidate`/`CandidateSet`, `Evidence`, `ChallengeReport`, `CtfError`, the `OpenCtf`/`BinaryView` session, the byte-observation projections over the pinned `data-binary-inspect`, and `workflow/{identify,triage,solve,verify}` | `tests/{challenge,candidate,workflow}.rs` |
+| `ctf-domain` (`open-ctf-domain`) | `Challenge`, `Candidate`/`CandidateSet`, `Evidence`, `ChallengeReport`, `CtfError`/`ErrorCode`, the `OpenCtf`/`BinaryView` session, the byte-observation projections over the pinned `data-binary-inspect`, and `workflow/{identify,triage,solve,verify}` | `tests/{challenge,candidate,error,workflow}.rs` |
 | `ctf-solvers` (`open-ctf-solvers`) | Caesar, XOR, cyclic, decoders, digests, JWT, URL                | `tests/{algorithms,fixtures}.rs` |
-| `ctf-formats` (`open-ctf-formats`) | `owners.rs` projections over the pinned Boost PE/ELF/Mach-O/container owners, plus product-local pcap, png, packer, overlay, unpack, gadgets, disasm, probe and inflate. `png` calls `data-checksum` for CRC and `data-compression` for zlib; `overlay` calls `data-binary-inspect::entropy`; `probe` calls `data-binary-probe` for anchored signatures | `tests/projections.rs` |
+| `ctf-formats` (`open-ctf-formats`) | `owners.rs` projections over the pinned Boost PE/ELF/Mach-O/container owners, plus product-local pcap, wifi, png, packer, overlay, unpack, gadgets, disasm, probe and inflate, and the `capture` pcap/pcapng reader shared by pcap/wifi. `png` calls `data-checksum` for CRC and `data-compression` for zlib; `overlay` calls `data-binary-inspect::entropy`; `probe` calls `data-binary-probe` for anchored signatures | `tests/projections.rs` |
 | `ctf-napi` (`open-ctf-napi`) | JSON-in/JSON-out exports, the private camelCase wire projection and candidate DTO, the handle table and the WebView host | `tests/candidates.rs` for the DTO; every other route is asserted through the CLI/SDK |
 
 Rules an agent must not break:
@@ -36,11 +36,13 @@ Rules an agent must not break:
   modules live only in `ctf-formats/src/owners.rs` as session → owner → report
   projections; do not add a second parser there. A module may stay product-local
   only with a recorded reason in the table.
-- `pcap` and `packer` stay product-local. `png` keeps only its chunk walk,
-  text policy and trailing-data policy; CRC-32 uses `data-checksum` and zlib
-  uses `data-compression`. The walker is removed when the shared image owner
-  exposes the same chunk, CRC and pixel facts. `overlay` must keep calling the
-  shared entropy owner and may not grow its own entropy loop again.
+- `pcap`, `wifi` and `packer` stay product-local. `capture` is the only
+  `pcap`/`pcapng` reader; `pcap` and `wifi` must not grow a second container
+  walk. `png` keeps only its chunk walk, text policy and trailing-data policy;
+  CRC-32 uses `data-checksum` and zlib uses `data-compression`. The walker is
+  removed when the shared image owner exposes the same chunk, CRC and pixel
+  facts. `overlay` must keep calling the shared entropy owner and may not grow
+  its own entropy loop again.
 - Cross-repository capabilities come from `boost.rs` through git dependencies
   pinned with `rev` in the workspace manifest. Never add a path dependency to a
   sibling checkout, and never add a branch or tag dependency.
@@ -81,10 +83,10 @@ The matrix in `capabilities()` is the support claim; ownership is separate:
   manifests and `Cargo.lock`, so `cargo tree -e normal,build,dev -i iced-x86`
   is empty.
 - **product-local** — no full owner today; the policy stays in `ctf-formats`.
-  The nine product-local modules (`pcap`, `png`, `packer`, `overlay`, `unpack`,
-  `gadgets`, `disasm`, `probe`, `inflate`) are listed with their reasons in
-  `documentation/duplication.md`. Their compression, checksum, entropy and
-  anchored-signature steps still call the owners above.
+  The ten product-local modules (`pcap`, `wifi`, `png`, `packer`, `overlay`,
+  `unpack`, `gadgets`, `disasm`, `probe`, `inflate`) are listed with their
+  reasons in `documentation/duplication.md`. Their compression, checksum,
+  entropy and anchored-signature steps still call the owners above.
 
 A product-local capability is still a truthful answer: never call it
 unsupported, and never claim it is migrated.
@@ -100,10 +102,10 @@ literal patterns call `find::find`.
 
 | Layer | Location | Owns |
 |-------|----------|------|
-| Format facts | `ctf-formats/tests/projections.rs` | Inline fixtures for PE/ELF/Mach-O/container/image/capture facts, PNG chunk/CRC/text/trailing behaviour, DEFLATE truncation/checksum/limit paths and container failure paths |
+| Format facts | `ctf-formats/tests/projections.rs` | Inline fixtures for PE/ELF/Mach-O/container/image/capture facts, pcap/wifi failure and boundary matrices, PNG chunk/CRC/text/trailing behaviour, DEFLATE truncation/checksum/limit paths and container failure paths |
 | Solver algorithms | `ctf-solvers/tests/{algorithms,fixtures}.rs` | Ranking, previews, failure codes, fixed digest vectors |
-| Product workflow | `ctf-domain/tests/{challenge,candidate,workflow}.rs` | Classification, ranking, report keys, session defaults, solve/verify |
-| Binding DTO | `ctf-napi/tests/candidates.rs` | Request defaults, response key names, enum values and rejection of an unknown solver source |
+| Product workflow | `ctf-domain/tests/{challenge,candidate,error,workflow}.rs` | Classification, ranking, report keys, published error codes, session defaults, solve/verify |
+| Binding DTO | `ctf-napi/tests/candidates.rs` | Request defaults, response key names, enum values, unknown-solver source rejection, damaged input and boundary limits |
 
 Fixtures are constructed in memory or recorded as fixed hex bytes with an
 independent expectation; never take the output of the code under test as the
@@ -234,10 +236,10 @@ Branch on `code`, never on message text. CLI usage failures add
 |--------------------------------------------------------------|------------------------------------------|
 | `projects/crates/ctf-domain/src/challenge.rs`                | `Challenge`, `BinaryView`, `OpenCtf`.    |
 | `projects/crates/ctf-domain/src/report.rs`                   | `capabilities()` and `ChallengeReport`.  |
-| `projects/crates/ctf-domain/src/error.rs`                    | Stable `CtfError` and `Result`.          |
+| `projects/crates/ctf-domain/src/error.rs`                    | Stable `CtfError`, `ErrorCode` and `Result`. |
 | `projects/crates/ctf-domain/src/workflow/`                   | Identify, triage, solve, verify.         |
 | `projects/crates/ctf-solvers/src/`                           | One solver algorithm per file.           |
-| `projects/crates/ctf-formats/src/`                           | `owners.rs` projection glue plus one product-local format policy per file. |
+| `projects/crates/ctf-formats/src/`                           | `owners.rs` projection glue, `capture.rs` shared pcap/pcapng reader, `bytes.rs` shared preview helpers, and one product-local format policy per file. |
 | `projects/crates/ctf-napi/src/lib.rs`                        | Entry points and the handle table.       |
 | `documentation/duplication.md`                               | Duplicated and product-local modules.    |
 | `projects/packages/open-ctf/src/api.ts`                      | `OpenCTF` session and `capabilities()`.  |
@@ -248,3 +250,24 @@ Branch on `code`, never on message text. CLI usage failures add
 | `projects/packages/open-ctf-skills/skills/open-ctf/SKILL.md` | The packaged skill.                      |
 
 The implemented surface is exactly what `open-ctf capabilities` reports.
+
+## Second-round acceptance gates (2026-11-27)
+
+- Every Boost edge is a git dependency pinned to the full 40-character
+  `rev = "3e865d5c96ffe4e6d4da2143f63b3d29f12d0dd7"`, matching `Cargo.lock`.
+  Never add a path dependency, branch or tag, and never reintroduce the short
+  `rev` spelling.
+- `data-compression` enables `deflate` and `brotli`; `data-binary-x64` uses
+  `default-features = false, features = ["decode"]`. Keep the production closure
+  free of `iced-x86`, `brotli`, `miniz_oxide`, `flate2`, `lzma-rs`, `xz2`,
+  `zstd` and `bzip2`.
+- `data-binary-container` owns PYC, PyInstaller, ASAR, NSIS and Tauri v2; add no
+  parser for them and no new variant without an owner decision. `wxapkg` is
+  OpenGRE's; `pcap` stays CTF-local.
+- Detailed DEFLATE/PNG/container assertions belong in
+  `ctf-formats/tests/projections.rs`; Boost keeps only per-capability smoke. A
+  missing fixture is a failure, not a skip.
+- `ctf-domain` has no JSON options constructor: callers build `OpenCtfOptions`
+  and call `OpenCtf::new`. Only `ctf-napi` DTOs may use camelCase serde.
+  `ctf-domain`, `ctf-formats` and `ctf-solvers` use `snake_case`; the host
+  protocol lives exclusively in the binding's `dto` module.

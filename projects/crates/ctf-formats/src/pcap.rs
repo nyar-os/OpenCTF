@@ -13,7 +13,10 @@ use std::{
 use data_binary_inspect::BinarySession;
 use serde::{Deserialize, Serialize};
 
-use crate::{CtfError, Result};
+use crate::{
+    CtfError, Result,
+    capture::{self, Accept},
+};
 
 /// Default cap on scanned packets.
 const DEFAULT_PACKET_LIMIT: usize = 100_000;
@@ -23,9 +26,6 @@ const MAX_PACKET_LIMIT: usize = 1_000_000;
 
 /// Maximum bytes read from one packet for header decoding.
 const PACKET_HEAD_LIMIT: u64 = 160;
-
-/// Maximum bytes accepted in one packet record.
-const MAX_PACKET_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Cap on aggregated protocol names.
 const MAX_PROTOCOLS: usize = 64;
@@ -106,28 +106,6 @@ fn default_packet_limit() -> usize {
     DEFAULT_PACKET_LIMIT
 }
 
-#[derive(Clone, Copy)]
-enum Endian {
-    Little,
-    Big,
-}
-
-impl Endian {
-    fn u16(self, bytes: &[u8]) -> u16 {
-        match self {
-            Self::Little => u16::from_le_bytes([bytes[0], bytes[1]]),
-            Self::Big => u16::from_be_bytes([bytes[0], bytes[1]]),
-        }
-    }
-
-    fn u32(self, bytes: &[u8]) -> u32 {
-        match self {
-            Self::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            Self::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        }
-    }
-}
-
 /// Summarizes one classic pcap capture.
 pub fn analyze(session: &BinarySession, options: &PcapOptions) -> Result<PcapReport> {
     let size = session.size();
@@ -135,79 +113,40 @@ pub fn analyze(session: &BinarySession, options: &PcapOptions) -> Result<PcapRep
     if start.checked_add(24).is_none_or(|end| end > size) {
         return Err(CtfError::parse("the range is too short to hold a pcap header"));
     }
-    let magic = session.read(start, 4)?;
-    let (endian, resolution) = match magic {
-        [0xd4, 0xc3, 0xb2, 0xa1] => (Endian::Little, "us"),
-        [0xa1, 0xb2, 0xc3, 0xd4] => (Endian::Big, "us"),
-        [0x4d, 0x3c, 0xb2, 0xa1] => (Endian::Little, "ns"),
-        [0xa1, 0xb2, 0x3c, 0x4d] => (Endian::Big, "ns"),
-        [0x0a, 0x0d, 0x0d, 0x0a] => {
-            return Err(CtfError::parse("pcapng sections are not decoded; only classic pcap is supported"));
-        }
-        _ => return Err(CtfError::parse("the range does not start with a pcap magic")),
-    };
-    let header = session.read(start + 4, 20)?;
-    let version = format!("{}.{}", endian.u16(&header[0..2]), endian.u16(&header[2..4]));
-    let snaplen = endian.u32(&header[12..16]);
-    let link_type = endian.u32(&header[16..20]);
-    let divisor = if resolution == "us" { 1_000_000.0 } else { 1_000_000_000.0 };
     let limit = options.limit.clamp(1, MAX_PACKET_LIMIT);
-
-    let mut report = PcapReport {
-        format: "pcap".to_string(),
-        endianness: match endian {
-            Endian::Little => "little".to_string(),
-            Endian::Big => "big".to_string(),
-        },
-        timestamp_resolution: resolution.to_string(),
-        version,
-        snaplen,
-        link_type,
-        link_name: link_name(link_type).to_string(),
-        packet_count: 0,
-        captured_bytes: 0,
-        first_timestamp: None,
-        last_timestamp: None,
-        protocols: Vec::new(),
-        endpoints: Vec::new(),
-        truncated: false,
-    };
     let mut protocols: BTreeMap<String, usize> = BTreeMap::new();
     let mut endpoints: BTreeMap<String, usize> = BTreeMap::new();
-    let mut cursor = start + 24;
-    while cursor + 16 <= size {
-        if report.packet_count == limit {
-            report.truncated = cursor < size;
-            break;
-        }
-        let record = session.read(cursor, 16)?;
-        let seconds = endian.u32(&record[0..4]);
-        let fraction = endian.u32(&record[4..8]);
-        let captured = endian.u32(&record[8..12]);
-        if captured > MAX_PACKET_BYTES {
-            report.truncated = true;
-            break;
-        }
-        let data_start = cursor + 16;
-        let data_end = match data_start.checked_add(u64::from(captured)) {
-            Some(end) if end <= size => end,
-            _ => {
-                report.truncated = true;
-                break;
-            }
-        };
-        let timestamp = f64::from(seconds) + f64::from(fraction) / divisor;
-        report.first_timestamp.get_or_insert(timestamp);
-        report.last_timestamp = Some(timestamp);
-        report.packet_count += 1;
-        report.captured_bytes += u64::from(captured);
-        let head = session.read(data_start, u64::from(captured).min(PACKET_HEAD_LIMIT))?;
-        dissect(link_type, head, &mut protocols, &mut endpoints);
-        cursor = data_end;
-    }
-    if cursor + 16 > size && cursor < size {
-        report.truncated = true;
-    }
+    let walk = capture::walk(
+        session,
+        start,
+        size,
+        limit,
+        PACKET_HEAD_LIMIT,
+        Accept::PcapOnly,
+        &mut |link_type, head, _total, _timestamp| {
+            dissect(link_type, head, &mut protocols, &mut endpoints);
+        },
+    )?;
+
+    let mut report = PcapReport {
+        format: walk.kind.as_str().to_string(),
+        endianness: match walk.endian {
+            capture::Endian::Little => "little".to_string(),
+            capture::Endian::Big => "big".to_string(),
+        },
+        timestamp_resolution: walk.resolution.as_str().to_string(),
+        version: walk.version,
+        snaplen: walk.snaplen,
+        link_type: walk.link_type,
+        link_name: link_name(walk.link_type).to_string(),
+        packet_count: walk.frames,
+        captured_bytes: walk.bytes,
+        first_timestamp: walk.first_timestamp,
+        last_timestamp: walk.last_timestamp,
+        protocols: Vec::new(),
+        endpoints: Vec::new(),
+        truncated: walk.truncated,
+    };
     report.protocols =
         ranked(protocols, MAX_PROTOCOLS).into_iter().map(|(name, packets)| PcapProtocol { name, packets }).collect();
     report.endpoints =

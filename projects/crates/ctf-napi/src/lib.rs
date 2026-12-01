@@ -48,7 +48,7 @@ mod registry {
     }
 
     pub(crate) fn missing(handle: u64) -> CtfError {
-        CtfError::new("handle/invalid", format!("no live binary has handle {handle}"))
+        CtfError::handle_invalid(format!("no live binary has handle {handle}"))
     }
 
     pub(crate) fn with_engine(

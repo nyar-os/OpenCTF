@@ -5,7 +5,7 @@
 //! format-fact assertions: the owner of each projection keeps them, the product
 //! workflow does not re-assert them.
 
-use open_ctf_domain::BinaryView;
+use open_ctf_domain::{BinaryView, CtfError};
 use open_ctf_formats::*;
 use std::{
     fs,
@@ -2829,6 +2829,159 @@ fn inflate_rejects_an_empty_range() {
     assert_eq!(error.code(), "binary/range");
 }
 
+/// Independent raw/zlib/gzip vectors produced once outside this workspace with
+/// Node.js 24.18.0, so no encoder inside this repository can hide a decoder bug.
+///
+/// - `RAW_HELLO`, `ZLIB_HELLO`, `GZIP_HELLO`: `deflateRawSync`, `deflateSync`
+///   and `gzipSync` of `Hello, DEFLATE!` at level 9 (15 plaintext bytes,
+///   Adler-32 `633603159`, CRC-32 `32427180`, ISIZE `15`).
+/// - `RAW_EMPTY`, `ZLIB_EMPTY`, `GZIP_EMPTY`: the same three encoders of a
+///   zero-length payload at level 9 (Adler-32 `1`, CRC-32 `0`, ISIZE `0`).
+/// - `RAW_BIG`, `GZIP_BIG`: level 6 of `0123456789abcdef` repeated 8192 times
+///   (131072 plaintext bytes over several blocks; CRC-32 `3671360`).
+/// - `GZIP_HEADER_FIELDS`: raw Deflate of `data-compression gzip header fields`
+///   (35 bytes, CRC-32 `3298751966`) wrapped in a member header carrying
+///   `FEXTRA`, `FNAME`, `FCOMMENT` and `FHCRC` `0xe808`.
+/// - `GZIP_MULTI`: two gzip members (`first member`, `second member`), 32 and
+///   33 bytes.
+const RAW_HELLO: &str = "f348cdc9c9d751707175f3710c71550400";
+const ZLIB_HELLO: &str = "78daf348cdc9c9d751707175f3710c7155040025c40457";
+const GZIP_HELLO: &str = "1f8b080000000000020af348cdc9c9d751707175f3710c71550400acccee010f000000";
+const RAW_EMPTY: &str = "0300";
+const ZLIB_EMPTY: &str = "78da030000000001";
+const GZIP_EMPTY: &str = "1f8b080000000000020a03000000000000000000";
+const RAW_BIG: &str = "edc7c901c0100000b09594bac641d97f840e22f9253c31bdb9d4d6c75cdf3ec1ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddaffd0f";
+const GZIP_BIG: &str = "1f8b080000000000000aedc7c901c0100000b09594bac641d97f840e22f9253c31bdb9d4d6c75cdf3ec1ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddaffd0f4005380000000200";
+const GZIP_HEADER_FIELDS: &str = "1f8b081e112233440003070041420300deadbe7061796c6f61642e7478740065787465726e616c20766563746f720008e84b492c49d44dcecf2d284a2d2ececccf5348afca2c50c8484d4c492d5248cb4ccd49290600def59ec423000000";
+const GZIP_MULTI: &str =
+    "1f8b080000000000020a4bcb2c2a2e51c84dcd4d4a2d0200a2f0308a0c0000001f8b080000000000020a2b4e4dcecf4b51c84dcd4d4a2d02002474fa9f0d000000";
+
+/// Raw Deflate of `the quick brown fox jumps over the lazy dog. ` repeated 60
+/// times (2700 plaintext bytes) with a dynamic Huffman block.
+const DYNAMIC_FOX: &str =
+    "edcadb1540301405d1564e057a2282785d22f1aa9ea5069ff3396b76eabcd61cdca02ada31abb1537d9e964db6fba8f4eeb1bc2fd5d6165f81c16030180c0683c13fe107";
+
+fn inflate_options(format: InflateFormat, limit: usize) -> InflateOptions {
+    InflateOptions { offset: 0, format, limit, output: None }
+}
+
+#[test]
+fn inflate_decodes_independent_vectors_and_detects_the_envelope() {
+    for (vector, format) in [(RAW_HELLO, "raw"), (ZLIB_HELLO, "zlib"), (GZIP_HELLO, "gzip")] {
+        let view = BinaryView::from_bytes("vector.bin", unhex(vector));
+        let report = view.inflate(&inflate_options(InflateFormat::Auto, 1024)).expect("reference vector");
+        assert_eq!(report.format, format, "auto must pick {format}");
+        assert_eq!(report.status, "complete");
+        assert_eq!(report.output_bytes, 15);
+        assert_eq!(report.head_ascii, "Hello, DEFLATE!");
+        assert!(!report.truncated);
+    }
+}
+
+#[test]
+fn inflate_decodes_empty_payloads_in_every_envelope() {
+    for vector in [RAW_EMPTY, ZLIB_EMPTY, GZIP_EMPTY] {
+        let view = BinaryView::from_bytes("empty.bin", unhex(vector));
+        let report = view.inflate(&inflate_options(InflateFormat::Auto, 1024)).expect("empty payload");
+        assert_eq!(report.output_bytes, 0);
+        assert_eq!(report.status, "complete");
+        assert_eq!(report.magic, "");
+        assert_eq!(report.head_ascii, "");
+    }
+}
+
+#[test]
+fn inflate_decodes_multi_block_payloads() {
+    for vector in [RAW_BIG, GZIP_BIG] {
+        let view = BinaryView::from_bytes("big.bin", unhex(vector));
+        let report = view.inflate(&inflate_options(InflateFormat::Auto, 1 << 20)).expect("multi-block payload");
+        assert_eq!(report.output_bytes, 131_072);
+        assert_eq!(report.status, "complete");
+        assert_eq!(report.head_ascii, "0123456789abcdef0123456789abcdef");
+    }
+}
+
+#[test]
+fn inflate_decodes_a_dynamic_huffman_block() {
+    let view = BinaryView::from_bytes("dynamic.bin", unhex(DYNAMIC_FOX));
+    let report = view.inflate(&inflate_options(InflateFormat::Raw, 1 << 20)).expect("dynamic block");
+    assert_eq!(report.output_bytes, 2700);
+    assert_eq!(report.status, "complete");
+    assert!(report.head_ascii.starts_with("the quick brown fox jumps over"), "got {}", report.head_ascii);
+}
+
+#[test]
+fn inflate_ignores_bytes_after_the_selected_member() {
+    for vector in [RAW_HELLO, ZLIB_HELLO, GZIP_HELLO] {
+        let mut bytes = unhex(vector);
+        bytes.extend_from_slice(b"TRAIL");
+        let view = BinaryView::from_bytes("trailing.bin", bytes);
+        let report = view.inflate(&inflate_options(InflateFormat::Auto, 1024)).expect("trailing bytes");
+        assert_eq!(report.output_bytes, 15);
+        assert_eq!(report.status, "complete");
+    }
+
+    let view = BinaryView::from_bytes("multi.gz", unhex(GZIP_MULTI));
+    let report = view.inflate(&inflate_options(InflateFormat::Gzip, 1024)).expect("first member");
+    assert_eq!(report.output_bytes, 12);
+    assert_eq!(report.head_ascii, "first member");
+    assert_eq!(report.status, "complete");
+}
+
+#[test]
+fn inflate_verifies_gzip_optional_header_fields() {
+    let vector = unhex(GZIP_HEADER_FIELDS);
+    let view = BinaryView::from_bytes("fields.gz", vector.clone());
+    let report = view.inflate(&inflate_options(InflateFormat::Gzip, 1024)).expect("header fields");
+    assert_eq!(report.output_bytes, 35);
+    assert_eq!(report.head_ascii, "data-compression gzip header fie");
+    assert_eq!(report.status, "complete");
+
+    let mut broken = vector;
+    broken[47] ^= 0xff;
+    let error = BinaryView::from_bytes("bad-fhcrc.gz", broken)
+        .inflate(&inflate_options(InflateFormat::Gzip, 1024))
+        .expect_err("a broken FHCRC must fail before the payload is emitted");
+    assert_eq!(error.code(), "binary/parse");
+    assert!(error.message().contains("checksum"), "got {}", error.message());
+}
+
+#[test]
+fn inflate_rejects_length_and_envelope_mismatches() {
+    let mut gzip = unhex(GZIP_HELLO);
+    let isize_at = gzip.len() - 4;
+    gzip[isize_at] ^= 0xff;
+    let error = BinaryView::from_bytes("isize.gz", gzip)
+        .inflate(&inflate_options(InflateFormat::Gzip, 1024))
+        .expect_err("a gzip ISIZE mismatch must fail");
+    assert_eq!(error.code(), "binary/parse");
+    assert!(error.message().contains("invalid"), "got {}", error.message());
+
+    // CMF 0x78 needs FLG ≡ 1 (mod 31); 0x20 sets FDICT.
+    let error = BinaryView::from_bytes("fdict.z", vec![0x78u8, 0x20, 0, 0, 0, 0])
+        .inflate(&inflate_options(InflateFormat::Zlib, 1024))
+        .expect_err("a preset dictionary is unsupported");
+    assert_eq!(error.code(), "binary/parse");
+
+    // CMF 0x88 declares CINFO 8, a window Deflate cannot honour.
+    let error = BinaryView::from_bytes("window.z", vec![0x88u8, 28, 0, 0, 0, 0])
+        .inflate(&inflate_options(InflateFormat::Zlib, 1024))
+        .expect_err("an out-of-range window declaration must fail");
+    assert_eq!(error.code(), "binary/parse");
+    assert!(error.message().contains("invalid"), "got {}", error.message());
+}
+
+#[test]
+fn inflate_reports_the_output_limit_on_a_partial_prefix() {
+    let view = BinaryView::from_bytes("big-limited.bin", unhex(RAW_BIG));
+    let report = view.inflate(&inflate_options(InflateFormat::Raw, 1000)).expect("bounded prefix");
+    assert_eq!(report.output_bytes, 791);
+    assert_eq!(report.status, "output-limit");
+    assert_eq!(report.limit, 1000);
+    assert!(report.truncated);
+    assert!(report.head_ascii.starts_with("0123456789abcdef"));
+}
+
 /// Standalone Brotli streams Tauri embeds, produced once outside this repository
 /// with Node.js 24.18.0
 /// `zlib.brotliCompressSync(payload, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } })`.
@@ -4191,4 +4344,123 @@ fn every_opcode_table_names_cache_and_resume() {
         assert!(table.iter().any(|(_, name)| *name == "RESUME"));
         assert!(table.iter().any(|(_, name)| *name == "LOAD_CONST"));
     }
+}
+
+fn pcap_error(bytes: Vec<u8>) -> CtfError {
+    BinaryView::from_bytes("capture.pcap", bytes).pcap(&PcapOptions::default()).expect_err("pcap must fail")
+}
+
+fn wifi_error(bytes: Vec<u8>) -> CtfError {
+    BinaryView::from_bytes("capture.pcap", bytes).wifi(&WifiOptions::default()).expect_err("wifi must fail")
+}
+
+#[test]
+fn pcap_failure_matrix_keeps_stable_codes_and_messages() {
+    let short = pcap_error(Vec::new());
+    assert_eq!(short.code(), "binary/parse");
+    assert_eq!(short.message(), "the range is too short to hold a pcap header");
+
+    // Twenty-three bytes are one short of the 24-byte global header.
+    let boundary = pcap_error(vec![0u8; 23]);
+    assert_eq!(boundary.code(), "binary/parse");
+    assert_eq!(boundary.message(), "the range is too short to hold a pcap header");
+
+    let unknown = pcap_error(vec![0u8; 24]);
+    assert_eq!(unknown.code(), "binary/parse");
+    assert_eq!(unknown.message(), "the range does not start with a pcap magic");
+
+    let mut pcapng = vec![0x0a, 0x0d, 0x0d, 0x0a];
+    pcapng.resize(24, 0);
+    let rejected = pcap_error(pcapng);
+    assert_eq!(rejected.code(), "binary/parse");
+    assert_eq!(rejected.message(), "pcapng sections are not decoded; only classic pcap is supported");
+
+    let view = BinaryView::from_bytes("capture.pcap", pcap_capture(1, &[]));
+    let outside = view.pcap(&PcapOptions { offset: Some(4096), ..PcapOptions::default() }).expect_err("offset");
+    assert_eq!(outside.code(), "binary/parse");
+    assert_eq!(outside.message(), "the range is too short to hold a pcap header");
+}
+
+#[test]
+fn pcap_reports_a_captured_length_above_the_cap_as_truncated() {
+    let mut bytes = pcap_capture(1, &[]);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+
+    let report = BinaryView::from_bytes("capture.pcap", bytes).pcap(&PcapOptions::default()).expect("pcap");
+    assert_eq!(report.packet_count, 0);
+    assert!(report.truncated);
+    assert_eq!(report.version, "2.4");
+    assert_eq!(report.snaplen, 65535);
+    assert_eq!(report.link_type, 1);
+}
+
+#[test]
+fn pcap_clamps_the_packet_limit_to_one() {
+    let report = BinaryView::from_bytes("capture.pcap", pcap_capture(1, &[vec![], vec![]]))
+        .pcap(&PcapOptions { limit: 0, ..PcapOptions::default() })
+        .expect("pcap");
+    assert_eq!(report.packet_count, 1);
+    assert!(report.truncated);
+}
+
+#[test]
+fn wifi_failure_matrix_keeps_stable_codes_and_messages() {
+    let short = wifi_error(vec![0u8; 3]);
+    assert_eq!(short.code(), "binary/parse");
+    assert_eq!(short.message(), "the range is too short to hold a capture header");
+
+    let unknown = wifi_error(vec![0u8; 12]);
+    assert_eq!(unknown.code(), "binary/parse");
+    assert_eq!(unknown.message(), "the range does not start with a pcap or pcapng header");
+
+    // A section header whose byte-order magic is not the pcapng BOM.
+    let mut broken_bom = vec![0x0a, 0x0d, 0x0d, 0x0a];
+    broken_bom.resize(12, 0);
+    let bom = wifi_error(broken_bom);
+    assert_eq!(bom.code(), "binary/parse");
+    assert_eq!(bom.message(), "the pcapng byte-order magic is unknown");
+
+    let wired = wifi_error(pcap_capture(1, &[]));
+    assert_eq!(wired.code(), "binary/parse");
+    assert_eq!(wired.message(), "the capture link type is not 802.11; wifi expects radiotap (127) or raw 802.11 (105)");
+
+    let view = BinaryView::from_bytes("capture.pcap", pcap_capture(127, &[]));
+    let outside = view.wifi(&WifiOptions { offset: Some(4096), ..WifiOptions::default() }).expect_err("offset");
+    assert_eq!(outside.code(), "binary/parse");
+    assert_eq!(outside.message(), "the range is too short to hold a capture header");
+
+    let handshake = BinaryView::from_bytes("capture.pcap", pcap_capture(0, &[]))
+        .wifi_handshake(&EapolOptions::default())
+        .expect_err("link");
+    assert_eq!(handshake.code(), "binary/parse");
+    assert_eq!(
+        handshake.message(),
+        "the capture link type is not Wi-Fi or Ethernet; wifi-handshake expects ethernet (1), 802.11 (105) or radiotap (127)"
+    );
+}
+
+#[test]
+fn wifi_reports_a_truncated_record_and_clamps_the_frame_limit() {
+    let mut truncated = pcap_capture(127, &[]);
+    truncated.extend_from_slice(&[0u8; 8]);
+    let report = BinaryView::from_bytes("capture.pcap", truncated).wifi(&WifiOptions::default()).expect("wifi");
+    assert_eq!(report.frames, 0);
+    assert!(report.truncated);
+
+    let radiotap = [0x00u8, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let bytes = pcap_capture(127, &[radiotap.to_vec(), radiotap.to_vec()]);
+    let limited =
+        BinaryView::from_bytes("capture.pcap", bytes).wifi(&WifiOptions { limit: 0, ..WifiOptions::default() }).expect("wifi");
+    assert_eq!(limited.frames, 1);
+    assert!(limited.truncated);
+}
+
+#[test]
+fn pmk_matches_the_ieee_vector() {
+    let mut pmk = [0u8; 32];
+    boost_crypto::kdf::pbkdf2_hmac_sha1(b"password", b"IEEE", 4096, &mut pmk).expect("pbkdf2");
+    assert_eq!(boost_crypto::encoding::hex_encode(&pmk), "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
 }

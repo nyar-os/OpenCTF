@@ -17,7 +17,10 @@ use data_binary_inspect::BinarySession;
 use data_compression::{BoundedDecode, CodecLimits, DecodeStatus, Envelope};
 use serde::{Deserialize, Serialize};
 
-use crate::{CtfError, Result};
+use crate::{
+    CtfError, Result,
+    bytes::{looks_like_zlib, spaced_hex},
+};
 
 /// Output cap applied when the caller does not ask for a smaller limit.
 const DEFAULT_LIMIT: usize = 4 * 1024 * 1024;
@@ -183,19 +186,9 @@ fn status_name(status: &DecodeStatus) -> &'static str {
     }
 }
 
-/// Whether the bytes carry a zlib header (deflate, valid check bits).
-fn looks_like_zlib(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] & 0x0f == 8 && bytes[0] >> 4 <= 7 && u16::from_be_bytes([bytes[0], bytes[1]]) % 31 == 0
-}
-
 /// Whether the bytes start with the gzip magic.
 fn looks_like_gzip(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b])
-}
-
-/// Renders bytes as lowercase spaced hex.
-fn spaced_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Renders printable ASCII and replaces every other byte with a dot.
