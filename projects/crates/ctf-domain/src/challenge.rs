@@ -103,8 +103,12 @@ impl BinaryView {
     }
 
     /// Extracts printable ASCII runs of at least `min_len` bytes.
-    pub fn strings(&self, min_len: usize) -> Vec<StringHit> {
-        self.session.strings(Some(min_len), None).hits
+    ///
+    /// The raw view has no product defaults, so the caller states the hit limit;
+    /// `None` is an explicit request for every run, while the product facade
+    /// ([`OpenCtf::strings`]) supplies its own default.
+    pub fn strings(&self, min_len: usize, limit: Option<usize>) -> Vec<StringHit> {
+        self.session.strings(Some(min_len), limit).hits
     }
 
     /// Extracts ASCII or ASCII-in-UTF-16LE runs with the requested encoding.

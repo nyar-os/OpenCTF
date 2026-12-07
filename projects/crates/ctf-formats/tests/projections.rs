@@ -3882,7 +3882,7 @@ fn pyc_rejects_a_non_marshal_input() {
 }
 
 #[test]
-fn pyc_options_use_camel_case_defaults() {
+fn pyc_options_use_documented_defaults() {
     let defaults: PycOptions = serde_json::from_str("{}").expect("empty wire options");
     assert_eq!(defaults.format, PycFormat::Auto);
     assert_eq!(defaults.code_limit, 1024);
@@ -3891,8 +3891,8 @@ fn pyc_options_use_camel_case_defaults() {
     let view = BinaryView::from_bytes("pyc-wire", pyc_fixture());
     let report = view.pyc(&defaults).expect("wire decode");
     let value = serde_json::to_value(&report).expect("serialize report");
-    assert_eq!(value["sourceFormat"], "marshal");
-    assert_eq!(value["codeCount"], 2);
+    assert_eq!(value["source_format"], "marshal");
+    assert_eq!(value["code_count"], 2);
     assert_eq!(value["codes"][0]["qualname"], "helper");
     assert_eq!(value["codes"][0]["instructions"][0]["caches"], 4);
     assert_eq!(value["codes"][0]["consts"][0]["repr"], "42");

@@ -8,7 +8,7 @@
 
 use data_binary_inspect::{
     BinarySession,
-    text::{TextMode, TextOptions, extract},
+    text::{TextMode, TextRuns, runs},
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,61 +118,84 @@ pub struct EncodedStringsReport {
     pub truncated: bool,
 }
 
+/// One lazy printable-run stream plus the label its hits report.
+struct Stream<'a> {
+    encoding: StringEncoding,
+    runs: std::iter::Peekable<TextRuns<'a>>,
+}
+
+/// Opens the lazy streams one [`StringEncoding`] reads.
+///
+/// UTF-16LE is read from a window starting at `offset`, so offset `0` and `1`
+/// cover the two byte alignments a wide string can start on. Stream order is the
+/// tie-break for runs that share an offset, matching the previous `(offset,
+/// encoding)` sort.
+fn streams<'a>(bytes: &'a [u8], min_length: usize, encoding: StringEncoding) -> Result<Vec<Stream<'a>>> {
+    let mut streams = Vec::with_capacity(3);
+    if matches!(encoding, StringEncoding::Ascii | StringEncoding::Both) {
+        streams.push(Stream {
+            encoding: StringEncoding::Ascii,
+            runs: runs(bytes, TextMode::Ascii, min_length, 0, None)?.peekable(),
+        });
+    }
+    if matches!(encoding, StringEncoding::Utf16Le | StringEncoding::Both) {
+        streams.push(Stream {
+            encoding: StringEncoding::Utf16Le,
+            runs: runs(bytes, TextMode::Utf16Le, min_length, 0, None)?.peekable(),
+        });
+        if bytes.len() > 1 {
+            streams.push(Stream {
+                encoding: StringEncoding::Utf16Le,
+                runs: runs(bytes, TextMode::Utf16Le, min_length, 1, Some(bytes.len() as u64 - 1))?.peekable(),
+            });
+        }
+    }
+    Ok(streams)
+}
+
 /// Scans one session with the requested encoding.
+///
+/// Each stream emits runs in increasing offset order, so merging the lazy
+/// iterators by offset is equivalent to sorting their union. Every run is
+/// counted for the exact `total`, but only the hits between `skip` and
+/// `skip + limit` decode their text, so paging a large file allocates only the
+/// requested page.
 pub(crate) fn scan(session: &BinarySession, options: &StringsOptions) -> Result<EncodedStringsReport> {
     let bytes = session.read(0, session.size())?;
     let min_length = options.min_length.max(1);
     let limit = if options.all { MAX_ALL_LIMIT } else { options.limit.min(MAX_LIMIT) };
 
-    let mut hits = match options.encoding {
-        StringEncoding::Ascii => scan_ascii(bytes, min_length)?,
-        StringEncoding::Utf16Le => scan_utf16(bytes, min_length)?,
-        StringEncoding::Both => {
-            let mut hits = scan_ascii(bytes, min_length)?;
-            hits.extend(scan_utf16(bytes, min_length)?);
-            hits.sort_by(|left, right| left.offset.cmp(&right.offset).then(left.encoding.cmp(&right.encoding)));
-            hits
+    let mut streams = streams(bytes, min_length, options.encoding)?;
+    let mut hits = Vec::with_capacity(limit.min(DEFAULT_LIMIT));
+    let mut total = 0usize;
+    loop {
+        let mut next: Option<(usize, u64)> = None;
+        for (index, stream) in streams.iter_mut().enumerate() {
+            if let Some(run) = stream.runs.peek() {
+                let offset = run.offset();
+                if next.is_none_or(|(_, best)| offset < best) {
+                    next = Some((index, offset));
+                }
+            }
         }
-    };
+        let Some((index, _)) = next
+        else {
+            break;
+        };
+        let run = streams[index].runs.next().expect("the peeked run exists");
+        if total >= options.skip && hits.len() < limit {
+            hits.push(EncodedStringHit {
+                offset: run.offset(),
+                length: run.length(),
+                encoding: streams[index].encoding,
+                value: run.decode(),
+            });
+        }
+        total += 1;
+    }
 
-    let total = hits.len();
     let skip = options.skip.min(total);
-    let mut hits = hits.split_off(skip);
-    let truncated = skip > 0 || hits.len() > limit;
-    hits.truncate(limit);
+    let truncated = skip > 0 || total > skip + hits.len();
 
     Ok(EncodedStringsReport { encoding: options.encoding, min_length, limit, skip, all: options.all, hits, total, truncated })
-}
-
-fn scan_ascii(bytes: &[u8], min_length: usize) -> Result<Vec<EncodedStringHit>> {
-    let options = TextOptions { mode: TextMode::Ascii, min_length, limit: None, offset: 0, length: None };
-    Ok(extract(bytes, &options)?
-        .hits
-        .into_iter()
-        .map(|hit| EncodedStringHit {
-            offset: hit.offset,
-            length: hit.length,
-            encoding: StringEncoding::Ascii,
-            value: hit.value,
-        })
-        .collect())
-}
-
-/// Scans both byte alignments so a run that starts on an odd offset is found.
-fn scan_utf16(bytes: &[u8], min_length: usize) -> Result<Vec<EncodedStringHit>> {
-    let mut hits = Vec::new();
-    for offset in [0_u64, 1_u64] {
-        if offset > bytes.len() as u64 {
-            continue;
-        }
-        let options = TextOptions { mode: TextMode::Utf16Le, min_length, limit: None, offset, length: None };
-        hits.extend(extract(bytes, &options)?.hits.into_iter().map(|hit| EncodedStringHit {
-            offset: hit.offset,
-            length: hit.length,
-            encoding: StringEncoding::Utf16Le,
-            value: hit.value,
-        }));
-    }
-    hits.sort_by_key(|hit| hit.offset);
-    Ok(hits)
 }

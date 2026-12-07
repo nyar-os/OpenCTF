@@ -151,7 +151,7 @@ impl Drop for TempFile {
 #[test]
 fn strings_report_offsets_and_honour_minimum_length() {
     let view = BinaryView::from_bytes("strings.bin", b"\x00hello\x00ab\x00world!\x00".to_vec());
-    let hits = view.strings(2);
+    let hits = view.strings(2, None);
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0].value, "hello");
     assert_eq!(hits[0].offset, 1);
@@ -160,7 +160,7 @@ fn strings_report_offsets_and_honour_minimum_length() {
     assert_eq!(hits[2].value, "world!");
     assert_eq!(hits[2].offset, 10);
 
-    let long = view.strings(3);
+    let long = view.strings(3, None);
     assert_eq!(long.len(), 2);
     assert_eq!(long[0].value, "hello");
     assert_eq!(long[1].value, "world!");
@@ -179,7 +179,7 @@ fn encoded_strings_match_the_ascii_scanner() {
     assert!(!report.truncated);
     let values: Vec<&str> = report.hits.iter().map(|hit| hit.value.as_str()).collect();
     assert_eq!(values, vec!["hello", "ab", "world!"]);
-    let legacy_hits = view.strings(2);
+    let legacy_hits = view.strings(2, None);
     let legacy: Vec<&str> = legacy_hits.iter().map(|hit| hit.value.as_str()).collect();
     assert_eq!(values, legacy);
     assert!(report.hits.iter().all(|hit| hit.encoding == StringEncoding::Ascii));
@@ -223,6 +223,43 @@ fn both_encodings_merge_in_offset_order() {
     assert_eq!(report.hits[1].offset, 7);
     assert_eq!(report.hits[1].encoding, StringEncoding::Utf16Le);
     assert_eq!(report.hits[1].value, "Hello");
+}
+
+// A deep page must slice the merged order, not each scanner: the limit applies
+// after the ASCII and both UTF-16 alignments are merged by offset.
+#[test]
+fn encoded_strings_apply_skip_and_limit_after_merging() {
+    // 1: ASCII "ABCD", 4: even-aligned UTF-16LE "DE", 9: odd-aligned "GH".
+    let bytes = [0x00u8, b'A', b'B', b'C', b'D', 0x00, b'E', 0x00, 0x00, b'G', 0x00, b'H', 0x00];
+    let view = BinaryView::from_bytes("paged.bin", bytes.to_vec());
+
+    let all = view
+        .strings_encoded(&StringsOptions {
+            min_length: 2,
+            limit: 100,
+            encoding: StringEncoding::Both,
+            ..StringsOptions::default()
+        })
+        .expect("all strings");
+    assert_eq!(all.total, 3);
+    assert!(!all.truncated);
+    assert_eq!(all.hits.len(), 3);
+
+    let page = view
+        .strings_encoded(&StringsOptions {
+            min_length: 2,
+            skip: 1,
+            limit: 1,
+            encoding: StringEncoding::Both,
+            ..StringsOptions::default()
+        })
+        .expect("merged page");
+    assert_eq!(page.total, 3);
+    assert_eq!(page.skip, 1);
+    assert!(page.truncated);
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0], all.hits[1]);
+    assert_eq!(page.hits[0].value, "DE");
 }
 
 #[test]
